@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <random>
 #include "../layers/embedding.h"
 #include "../layers/add.h"

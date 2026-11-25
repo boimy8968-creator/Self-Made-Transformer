@@ -1,4 +1,8 @@
 #include "../data/data_loader.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdexcept>
 #include <iostream>
 
@@ -10,45 +14,54 @@ __global__ void cast_int_to_float_kernel(const int32_t* __restrict__ in, float* 
     }
 }
 
-BinaryDataLoader::BinaryDataLoader(const std::string& filename, int max_batch_size, int max_seq_len) 
-    : current_offset(0) {
+BinaryDataLoader::BinaryDataLoader(const std::string& filename, int max_batch_size, int max_seq_len)
+    : fd(-1), mapped_data(nullptr), file_size(0), total_tokens(0), current_offset(0),
+      d_batch_ints(nullptr), max_capacity(max_batch_size * max_seq_len) {
     
-    max_capacity = max_batch_size * max_seq_len;
-    
+    auto fail = [&](const std::string& msg) {
+        if (fd != -1) {
+            close(fd);
+            fd = -1;
+        }
+        if (d_batch_ints) {
+            cudaFree(d_batch_ints);
+            d_batch_ints = nullptr;
+        }
+        throw std::runtime_error(msg);
+    };
+
     // Allocate persistent GPU buffer to avoid malloc overhead during streaming
     cudaError_t err = cudaMalloc(&d_batch_ints, max_capacity * sizeof(int32_t));
     if (err != cudaSuccess) {
-        throw std::runtime_error("Failed to allocate GPU buffer for DataLoader.");
+        d_batch_ints = nullptr;
+        fail("Failed to allocate GPU buffer for DataLoader.");
     }
 
-    // 1. Open the file mapping via Windows API
-    hFile = CreateFileA(filename.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("Failed to open binary dataset file: " + filename);
+    // 1. Open the binary dataset file via POSIX open()
+    fd = open(filename.c_str(), O_RDONLY);
+    if (fd == -1) {
+        fail("Failed to open binary dataset file: " + filename);
     }
 
-    // 2. Determine file bounds
-    LARGE_INTEGER size;
-    GetFileSizeEx(hFile, &size);
-    file_size = size.QuadPart;
+    // 2. Determine file bounds via fstat()
+    struct stat st;
+    if (fstat(fd, &st) == -1) {
+        fail("Failed to stat binary dataset file: " + filename);
+    }
+    if (st.st_size <= 0) {
+        fail("Binary dataset file is empty: " + filename);
+    }
+    file_size = static_cast<size_t>(st.st_size);
     total_tokens = file_size / sizeof(int32_t);
 
-    // 3. Create standard file mapping object
-    hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (hMapping == NULL) {
-        CloseHandle(hFile);
-        throw std::runtime_error("Failed to create file mapping.");
+    // 3. Map the entire view into the application's virtual address space via POSIX mmap()
+    void* ptr = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (ptr == MAP_FAILED) {
+        fail("Failed to map view of file: " + filename);
     }
+    mapped_data = static_cast<int32_t*>(ptr);
 
-    // 4. Map the entire view into the application's virtual address space
-    mapped_data = (int32_t*)MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
-    if (mapped_data == NULL) {
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
-        throw std::runtime_error("Failed to map view of file.");
-    }
-
-    // 5. Pin the virtual memory! This is the core optimization for zero-copy streaming.
+    // 4. Pin the virtual memory! This is the core optimization for zero-copy streaming.
     // It locks the memory pages in physical RAM, giving the CUDA DMA engine direct access.
     err = cudaHostRegister(mapped_data, file_size, cudaHostRegisterReadOnly);
     if (err != cudaSuccess) {
@@ -58,12 +71,11 @@ BinaryDataLoader::BinaryDataLoader(const std::string& filename, int max_batch_si
 
 BinaryDataLoader::~BinaryDataLoader() {
     if (d_batch_ints) cudaFree(d_batch_ints);
-    if (mapped_data) {
+    if (mapped_data != nullptr && mapped_data != MAP_FAILED) {
         cudaHostUnregister(mapped_data); // Always unregister pinned memory
-        UnmapViewOfFile(mapped_data);
+        munmap(mapped_data, file_size);
     }
-    if (hMapping) CloseHandle(hMapping);
-    if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+    if (fd != -1) close(fd);
 }
 
 std::shared_ptr<Tensor> BinaryDataLoader::get_next_batch(int batch_size, int seq_len, cudaStream_t stream) {

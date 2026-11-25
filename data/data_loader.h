@@ -1,15 +1,15 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <memory>
-#include <windows.h>
 #include <cuda_runtime.h>
 #include "../core/tensor.h"
 
 class BinaryDataLoader {
 private:
-    HANDLE hFile;
-    HANDLE hMapping;
+    int fd;
     int32_t* mapped_data;
     size_t file_size;
     size_t total_tokens;

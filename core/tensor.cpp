@@ -1,4 +1,5 @@
 #include "../core/tensor.h"
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <iostream>
@@ -87,7 +88,7 @@ int Tensor::get_offset(const vector<int>& indices) const {
 }
 
 void Tensor::fill(const vector<float>& values) {
-    if (values.size() != total_size) {
+    if (values.size() != static_cast<size_t>(total_size)) {
         throw invalid_argument("Error: Number of values provided does not match tensor's total_size.");
     }
     cudaError_t err = cudaMemcpy(data.get(), values.data(), total_size * sizeof(float), cudaMemcpyHostToDevice);

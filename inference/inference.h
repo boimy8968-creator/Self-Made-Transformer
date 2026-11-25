@@ -6,6 +6,7 @@
 #include "../inference/kv_cache.h"
 #include <memory>
 #include <string>
+#include <vector>
 
 class CausalSelfAttention {
 public:

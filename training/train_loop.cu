@@ -2,9 +2,10 @@
 #include <vector>
 #include <memory>
 #include <chrono>
+#include <cmath>
+#include <stdexcept>
 #include <cuda_runtime.h>
 #include "../core/tensor.h"
-#include "../core/graph_runner.h"
 #include "../layers/fused_modules.h"
 #include "../layers/bmm.h"
 #include "../core/autograd.h"
@@ -70,6 +71,7 @@ __global__ void cross_entropy_forward_kernel(const float* logits, const float* t
             sum_exp += exp(logits[idx * num_classes + c] - max_val);
         }
         
+        int target_class = (int)targets[idx];
         float prob = exp(logits[idx * num_classes + target_class] - max_val) / sum_exp;
         loss[idx] = -logf(fmaxf(prob, 1e-7f));
     }
@@ -211,69 +213,64 @@ int main() {
     cudaMallocAsync(&d_t, sizeof(int), 0);
     cudaMemsetAsync(d_t, 0, sizeof(int), 0);
     
-    CUDAGraphRunner runner;
-    
-    std::cout << "Capturing graph..." << std::endl;
-    try {
-        runner.capture([&]() {
-            // Forward
-            auto out = model.forward(x);
-            
-            out->shape = {B * S, D};
-            target->shape = {B * S};
-            auto loss = cross_entropy_loss(out, target);
-            
-            // Backward
-            backward(loss);
-            
-            // AdamW
-            step_t_kernel<<<1, 1>>>(d_t);
-            for (auto& st : states) {
-                int threads = 256;
-                int blocks = (st.param->total_size + threads - 1) / threads;
-                adamw_kernel<<<blocks, threads>>>(
-                    st.param->data.get(),
-                    st.param->grad.get(),
-                    st.m,
-                    st.v,
-                    1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f,
-                    st.param->total_size,
-                    d_t
-                );
-                cudaMemsetAsync(st.param->grad.get(), 0, st.param->total_size * sizeof(float), 0);
-            }
-            cudaMemsetAsync(x->grad.get(), 0, x->total_size * sizeof(float), 0);
-        });
-    } catch(const std::exception& e) {
-        std::cerr << "Exception: " << e.what() << std::endl;
-        return 1;
-    }
-    
-    std::cout << "Graph captured. Running 100 iterations..." << std::endl;
-    
-    // Warmup
-    try {
-        for (int i = 0; i < 10; ++i) {
-            runner.execute();
+    auto run_step = [&]() {
+        // Forward
+        auto out = model.forward(x);
+        
+        out->shape = {B * S, D};
+        target->shape = {B * S};
+        auto loss = cross_entropy_loss(out, target);
+        
+        // Backward
+        backward(loss);
+        
+        // AdamW
+        step_t_kernel<<<1, 1>>>(d_t);
+        for (auto& st : states) {
+            int threads = 256;
+            int blocks = (st.param->total_size + threads - 1) / threads;
+            adamw_kernel<<<blocks, threads>>>(
+                st.param->data.get(),
+                st.param->grad.get(),
+                st.m,
+                st.v,
+                1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f,
+                st.param->total_size,
+                d_t
+            );
+            cudaMemsetAsync(st.param->grad.get(), 0, st.param->total_size * sizeof(float), 0);
         }
-    } catch(const std::exception& e) {
-        std::cerr << "Exception during execute: " << e.what() << std::endl;
+        cudaMemsetAsync(x->grad.get(), 0, x->total_size * sizeof(float), 0);
+    };
+
+    try {
+        std::cout << "Running warmup iterations eagerly..." << std::endl;
+        for (int i = 0; i < 10; ++i) {
+            run_step();
+        }
+        cudaDeviceSynchronize();
+
+        std::cout << "Running 100 eager iterations..." << std::endl;
+        auto start = std::chrono::high_resolution_clock::now();
+
+        int iters = 100;
+        for (int i = 0; i < iters; ++i) {
+            run_step();
+        }
+        cudaDeviceSynchronize();
+
+        auto end = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> diff = end - start;
+
+        double avg_ms = diff.count() / iters;
+        std::cout << "Average latency per step: " << avg_ms << " ms" << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "Exception during eager execution: " << e.what() << std::endl;
+        cudaFreeAsync(d_t, 0);
         return 1;
     }
 
-    auto start = std::chrono::high_resolution_clock::now();
-    
-    int iters = 100;
-    for (int i = 0; i < iters; ++i) {
-        runner.execute();
-    }
-
-    auto end = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double, std::milli> diff = end - start;
-    
-    double avg_ms = diff.count() / iters;
-    std::cout << "Average latency per step: " << avg_ms << " ms" << std::endl;
-    
+    cudaFreeAsync(d_t, 0);
     return 0;
 }
 

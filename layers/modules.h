@@ -102,14 +102,16 @@ public:
         auto scores = bmm(q, k, true); 
         scores = scale(scores, 1.0f / std::sqrt((float)head_dim));
                 scores = apply_causal_mask(scores);
+#ifdef DEBUG_TELEMETRY
         static int calls = 0;
         if (calls++ % 100 == 0) {
             std::vector<float> h_s(scores->total_size);
             cudaMemcpy(h_s.data(), scores->data.get(), scores->total_size * sizeof(float), cudaMemcpyDeviceToHost);
             float max_s = -1e9f;
             for (float s : h_s) if (s > max_s && s > -1e8f) max_s = s;
-            std::cout << "[Softmax Telemetry] Max Pre-Softmax Logit: " << max_s << std::endl;
+            std::cerr << "[Softmax Telemetry] Max Pre-Softmax Logit: " << max_s << std::endl;
         }
+#endif
         auto probs = softmax(scores);
         
         auto context = bmm(probs, v, false);

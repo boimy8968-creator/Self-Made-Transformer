@@ -1,6 +1,8 @@
 #include "../training/checkpoint.h"
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <stdexcept>
 #include <vector>
 #include <cuda_runtime.h>
 

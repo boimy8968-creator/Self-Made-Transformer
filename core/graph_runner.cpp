@@ -1,7 +1,7 @@
 #include "../core/graph_runner.h"
 #include <stdexcept>
 
-CUDAGraphRunner::CUDAGraphRunner() : is_captured(false), graph(nullptr), instance(nullptr) {}
+CUDAGraphRunner::CUDAGraphRunner() : graph(nullptr), instance(nullptr), is_captured(false) {}
 
 CUDAGraphRunner::~CUDAGraphRunner() {
     if (instance) cudaGraphExecDestroy(instance);
