@@ -89,6 +89,16 @@ __global__ void copy_kernel(const float* in, float* out, int total_size) {
     if (idx < total_size) out[idx] = in[idx];
 }
 
+static bool is_contiguous(const std::shared_ptr<Tensor>& t) {
+    if (t->shape.empty()) return true;
+    int expected_stride = 1;
+    for (int i = static_cast<int>(t->shape.size()) - 1; i >= 0; --i) {
+        if (t->strides[i] != expected_stride) return false;
+        expected_stride *= t->shape[i];
+    }
+    return true;
+}
+
 std::shared_ptr<Tensor> view(std::shared_ptr<Tensor> input, const std::vector<int>& shape) {
     int expected_size = 1;
     for (int s : shape) expected_size *= s;
@@ -96,7 +106,22 @@ std::shared_ptr<Tensor> view(std::shared_ptr<Tensor> input, const std::vector<in
         throw std::invalid_argument("View shape must have same total size as input.");
     }
 
-    // Since our system requires contiguous tensors for vectorized BMM, view performs a physical copy to ensure safety.
+    if (is_contiguous(input)) {
+        // Zero-copy metadata view sharing data/grad buffers; empty closure avoids double-accumulating grads
+        auto out = std::make_shared<Tensor>(std::vector<int>{}, false);
+        out->shape = shape;
+        out->total_size = input->total_size;
+        out->requires_grad = input->requires_grad;
+        out->data = input->data;
+        out->grad = input->grad;
+        out->compute_strides();
+        if (input->requires_grad) {
+            out->parents.push_back(input);
+        }
+        return out;
+    }
+
+    // Fallback for non-contiguous tensors: physical copy to maintain contiguous layout for BMM
     auto out = std::make_shared<Tensor>(shape, input->requires_grad);
     
     int threads = 256;

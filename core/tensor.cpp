@@ -49,8 +49,8 @@ Tensor::Tensor(const vector<int>& target_shape, bool req_grad) {
             if (ptr != nullptr) cudaFreeAsync(ptr, cudaStreamPerThread);
             });
 
-        // Gradients start at exactly zero
-        cudaMemset(grad.get(), 0, total_size * sizeof(float));
+        // Gradients start at exactly zero asynchronously on the tensor's stream
+        cudaMemsetAsync(grad.get(), 0, total_size * sizeof(float), cudaStreamPerThread);
     }
     else {
         grad = nullptr;

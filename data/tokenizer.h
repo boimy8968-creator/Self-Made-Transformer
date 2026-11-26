@@ -13,6 +13,6 @@ public:
     void add_token(const std::string& token);
     bool load_vocab(const std::string& vocab_path);
     bool save_vocab(const std::string& vocab_path);
-    std::vector<int> encode(const std::string& text, bool update_vocab = false);
+    std::vector<int> encode(const std::string& text, bool update_vocab = false, bool add_eos = true);
     std::string decode(const std::vector<int>& ids);
 };

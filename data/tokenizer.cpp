@@ -42,7 +42,7 @@ bool Tokenizer::save_vocab(const std::string& vocab_path) {
     return true;
 }
 
-std::vector<int> Tokenizer::encode(const std::string& text, bool update_vocab) {
+std::vector<int> Tokenizer::encode(const std::string& text, bool update_vocab, bool add_eos) {
     std::vector<int> ids;
     ids.push_back(token_to_id["<bos>"]);
     
@@ -60,7 +60,9 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool update_vocab) {
             }
         }
     }
-    ids.push_back(token_to_id["<eos>"]);
+    if (add_eos) {
+        ids.push_back(token_to_id["<eos>"]);
+    }
     return ids;
 }
 

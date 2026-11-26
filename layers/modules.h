@@ -9,9 +9,16 @@
 
 #include "../layers/scale.h"
 #include "../layers/causal_mask.h"
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <iostream>
+
+inline uint32_t next_layer_init_seed() {
+    static std::atomic<uint32_t> counter{42};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
 
 // High-level Modules for building Transformer architectures
 class Linear {
@@ -19,15 +26,15 @@ public:
     std::shared_ptr<Tensor> weight; // [Out, In] -> We store it this way to do (X * W^T) for BMM compatibility
     std::shared_ptr<Tensor> bias;
 
-    Linear(int in_features, int out_features, bool has_bias = true) {
+    Linear(int in_features, int out_features, bool has_bias = true, float init_std = 0.02f) {
         weight = std::make_shared<Tensor>(std::vector<int>{out_features, in_features}, true);
         if (has_bias) {
             bias = std::make_shared<Tensor>(std::vector<int>{out_features}, true);
         }
         std::vector<float> init_w(out_features * in_features);
-        std::mt19937 gen(42);
-        std::normal_distribution<float> d(0.0f, 0.02f);
-        for(int i=0; i<init_w.size(); ++i) init_w[i] = d(gen);
+        std::mt19937 gen(next_layer_init_seed());
+        std::normal_distribution<float> d(0.0f, init_std);
+        for(size_t i=0; i<init_w.size(); ++i) init_w[i] = d(gen);
         weight->fill(init_w);
         if (has_bias) {
             std::vector<float> init_b(out_features, 0.0f);
@@ -75,12 +82,12 @@ public:
     std::shared_ptr<Linear> v_proj;
     std::shared_ptr<Linear> out_proj;
 
-    MultiHeadAttention(int embed_dim, int num_heads) : embed_dim(embed_dim), num_heads(num_heads) {
+    MultiHeadAttention(int embed_dim, int num_heads, float residual_std = 0.02f) : embed_dim(embed_dim), num_heads(num_heads) {
         head_dim = embed_dim / num_heads;
         q_proj = std::make_shared<Linear>(embed_dim, embed_dim, true);
         k_proj = std::make_shared<Linear>(embed_dim, embed_dim, true);
         v_proj = std::make_shared<Linear>(embed_dim, embed_dim, true);
-        out_proj = std::make_shared<Linear>(embed_dim, embed_dim, true);
+        out_proj = std::make_shared<Linear>(embed_dim, embed_dim, true, residual_std);
     }
 
     std::shared_ptr<Tensor> forward(std::shared_ptr<Tensor> x) {

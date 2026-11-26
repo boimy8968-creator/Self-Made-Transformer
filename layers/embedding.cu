@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdint>
 #include <random>
 #include "../layers/embedding.h"
@@ -57,11 +58,12 @@ __global__ void generate_pos_ids_kernel(int32_t* pos_ids, int seq_len, int total
 }
 
 Embedding::Embedding(int v_size, int dim) : vocab_size(v_size), embed_dim(dim) {
+    static std::atomic<uint32_t> seed_counter{10000};
     weight = std::make_shared<Tensor>(std::vector<int>{vocab_size, embed_dim}, true);
     std::vector<float> data(vocab_size * embed_dim);
-    std::mt19937 gen(42);
+    std::mt19937 gen(seed_counter.fetch_add(1, std::memory_order_relaxed));
     std::normal_distribution<float> d(0.0f, 0.02f);
-    for(int i=0; i<data.size(); ++i) data[i] = d(gen);
+    for(size_t i=0; i<data.size(); ++i) data[i] = d(gen);
     weight->fill(data);
 }
 

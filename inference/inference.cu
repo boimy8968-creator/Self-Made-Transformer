@@ -14,8 +14,8 @@ void run_autoregressive_inference(
     float temperature, 
     float top_p) 
 {
-    // 1. Encode initial prompt
-    std::vector<int> tokens = tokenizer.encode(prompt);
+    // 1. Encode initial prompt (keep <bos>, omit <eos> so the model continues the prompt)
+    std::vector<int> tokens = tokenizer.encode(prompt, false, false);
     std::cout << prompt;
 
     std::random_device rd;

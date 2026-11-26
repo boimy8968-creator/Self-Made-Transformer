@@ -35,39 +35,69 @@ __global__ void scale_gradients_kernel(float* __restrict__ grad, float scale, in
     }
 }
 
-void clip_grad_norm(const std::vector<std::shared_ptr<Tensor>>& parameters, float max_norm) {
-    float total_sq_norm = 0.0f;
-    
-    // Accumulate squared norms
-    for (auto& p : parameters) {
-        if (!p->requires_grad || !p->grad) continue;
-        
-        int size = p->total_size;
-        int threads = 256;
-        int blocks = (size + threads - 1) / threads;
-        
-        float* d_partial;
-        cudaMalloc(&d_partial, blocks * sizeof(float));
-        
-        sum_squares_kernel<<<blocks, threads, threads * sizeof(float)>>>(p->grad.get(), d_partial, size);
-        
-        std::vector<float> h_partial(blocks);
-        cudaMemcpy(h_partial.data(), d_partial, blocks * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaFree(d_partial);
-        
-        for (float val : h_partial) {
-            total_sq_norm += val;
+namespace {
+struct ClipWorkspace {
+    float* d_partial = nullptr;
+    size_t capacity = 0;
+    std::vector<float> h_partial;
+
+    ~ClipWorkspace() {
+        if (d_partial) cudaFree(d_partial);
+    }
+
+    void ensure(size_t needed_blocks) {
+        if (needed_blocks > capacity) {
+            if (d_partial) {
+                cudaFree(d_partial);
+                d_partial = nullptr;
+            }
+            cudaMalloc(&d_partial, needed_blocks * sizeof(float));
+            capacity = needed_blocks;
+        }
+        if (h_partial.size() < needed_blocks) {
+            h_partial.resize(needed_blocks);
         }
     }
-    
-    float total_norm = std::sqrt(total_sq_norm);
-    
+};
+} // namespace
+
+void clip_grad_norm(const std::vector<std::shared_ptr<Tensor>>& parameters, float max_norm) {
+    static ClipWorkspace ws;
+    const int threads = 256;
+
+    size_t total_blocks = 0;
+    for (const auto& p : parameters) {
+        if (!p->requires_grad || !p->grad || p->total_size <= 0) continue;
+        total_blocks += static_cast<size_t>((p->total_size + threads - 1) / threads);
+    }
+    if (total_blocks == 0) return;
+
+    ws.ensure(total_blocks);
+
+    size_t offset = 0;
+    for (const auto& p : parameters) {
+        if (!p->requires_grad || !p->grad || p->total_size <= 0) continue;
+        int size = p->total_size;
+        int blocks = (size + threads - 1) / threads;
+        sum_squares_kernel<<<blocks, threads, threads * sizeof(float)>>>(
+            p->grad.get(), ws.d_partial + offset, size);
+        offset += static_cast<size_t>(blocks);
+    }
+
+    cudaMemcpy(ws.h_partial.data(), ws.d_partial, total_blocks * sizeof(float), cudaMemcpyDeviceToHost);
+
+    double total_sq_norm = 0.0;
+    for (size_t i = 0; i < total_blocks; ++i) {
+        total_sq_norm += static_cast<double>(ws.h_partial[i]);
+    }
+
+    float total_norm = static_cast<float>(std::sqrt(total_sq_norm));
+
     if (total_norm > max_norm) {
         float scale_factor = max_norm / (total_norm + 1e-6f);
-        for (auto& p : parameters) {
-            if (!p->requires_grad || !p->grad) continue;
+        for (const auto& p : parameters) {
+            if (!p->requires_grad || !p->grad || p->total_size <= 0) continue;
             int size = p->total_size;
-            int threads = 256;
             int blocks = (size + threads - 1) / threads;
             scale_gradients_kernel<<<blocks, threads>>>(p->grad.get(), scale_factor, size);
         }

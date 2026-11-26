@@ -217,39 +217,185 @@ __global__ void bmm_forward_transB_kernel(
     }
 }
 
-// Backward kernels for BMM (simplified naive for demonstration, would be tiled in prod)
-__global__ void bmm_backward_A_kernel(float* dA, const float* dC, const float* B, int M, int N, int K, int b_stride_A, int b_stride_B, int b_stride_C, bool transB) {
+// ==========================================
+// 2B. GPU Workers: Tiled BMM Backward
+// ==========================================
+__global__ void bmm_backward_A_kernel(
+    float* __restrict__ dA, const float* __restrict__ dC, const float* __restrict__ B,
+    int M, int N, int K, int b_stride_A, int b_stride_B, int b_stride_C, bool transB)
+{
     int batch_idx = blockIdx.z;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    if (row < M && col < K) {
-        float sum = 0.0f;
-        for (int j = 0; j < N; ++j) {
-            float dC_val = dC[batch_idx * b_stride_C + row * N + j];
-            float B_val = transB ? B[batch_idx * b_stride_B + j * K + col] : B[batch_idx * b_stride_B + col * N + j];
-            sum += dC_val * B_val;
+    float* batch_dA = dA + batch_idx * b_stride_A;
+    const float* batch_dC = dC + batch_idx * b_stride_C;
+    const float* batch_B = B + batch_idx * b_stride_B;
+
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * blockDim.x + tx;
+
+    __shared__ float s_L[BM][BK + 1];
+    __shared__ float s_R[BK][BN + 1];
+
+    float r_out[TM][TN] = {0.0f};
+    float r_L[TM];
+    float r_R[TN];
+
+    int num_tiles = (N + BK - 1) / BK;
+    for (int t = 0; t < num_tiles; ++t) {
+        // Load dC tile [BM, BK] -> s_L[64][16]
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            int lr = step * 16 + (tid / 16);
+            int lc = tid % 16;
+            int gm = by * BM + lr;
+            int gn = t * BK + lc;
+            s_L[lr][lc] = (gm < M && gn < N) ? batch_dC[gm * N + gn] : 0.0f;
         }
-        atomicAdd(&dA[batch_idx * b_stride_A + row * K + col], sum);
+
+        // Load B tile [BK, BN] -> s_R[16][64] (inner N, outer K)
+        if (transB) {
+            // B is [N, K]: coalesced along K
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                int rr = step * 4 + (tid / 64);
+                int rc = tid % 64;
+                int gn = t * BK + rr;
+                int gk = bx * BN + rc;
+                s_R[rr][rc] = (gn < N && gk < K) ? batch_B[gn * K + gk] : 0.0f;
+            }
+        } else {
+            // B is [K, N]: coalesced along N, transpose into s_R[n_local][k_local]
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                int gk_local = step * 16 + (tid / 16);
+                int gn_local = tid % 16;
+                int gk = bx * BN + gk_local;
+                int gn = t * BK + gn_local;
+                s_R[gn_local][gk_local] = (gk < K && gn < N) ? batch_B[gk * N + gn] : 0.0f;
+            }
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int p = 0; p < BK; ++p) {
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) r_L[i] = s_L[ty * TM + i][p];
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) r_R[j] = s_R[p][tx * TN + j];
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    r_out[i][j] += r_L[i] * r_R[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int base_row = by * BM + ty * TM;
+    int base_col = bx * BN + tx * TN;
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        int out_row = base_row + i;
+        if (out_row < M) {
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                int out_col = base_col + j;
+                if (out_col < K) {
+                    batch_dA[out_row * K + out_col] += r_out[i][j];
+                }
+            }
+        }
     }
 }
 
-__global__ void bmm_backward_B_kernel(float* dB, const float* A, const float* dC, int M, int N, int K, int b_stride_A, int b_stride_B, int b_stride_C, bool transB) {
+__global__ void bmm_backward_B_kernel(
+    float* __restrict__ dB, const float* __restrict__ A, const float* __restrict__ dC,
+    int M, int N, int K, int b_stride_A, int b_stride_B, int b_stride_C, bool transB)
+{
+    // Computes dB[limit1, limit2] += L^T[limit1, M] @ R[M, limit2]
     int batch_idx = blockIdx.z;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    
+    float* batch_dB = dB + batch_idx * b_stride_B;
+    const float* batch_A = A + batch_idx * b_stride_A;
+    const float* batch_dC = dC + batch_idx * b_stride_C;
+
     int limit1 = transB ? N : K;
     int limit2 = transB ? K : N;
-    
-    if (row < limit1 && col < limit2) {
-        float sum = 0.0f;
-        for (int i = 0; i < M; ++i) {
-            float A_val = A[batch_idx * b_stride_A + i * K + (transB ? col : row)];
-            float dC_val = dC[batch_idx * b_stride_C + i * N + (transB ? row : col)];
-            sum += A_val * dC_val;
+    const float* L_mat = transB ? batch_dC : batch_A; // [M, limit1]
+    const float* R_mat = transB ? batch_A : batch_dC; // [M, limit2]
+
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * blockDim.x + tx;
+
+    __shared__ float s_L[BM][BK + 1];
+    __shared__ float s_R[BK][BN + 1];
+
+    float r_out[TM][TN] = {0.0f};
+    float r_L[TM];
+    float r_R[TN];
+
+    int num_tiles = (M + BK - 1) / BK;
+    for (int t = 0; t < num_tiles; ++t) {
+        // Load L_mat^T tile [BM, BK] (coalesced along limit1)
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            int l_col = tid % 64;
+            int l_row = step * 4 + (tid / 64);
+            int gm = t * BK + l_row;
+            int g1 = by * BM + l_col;
+            s_L[l_col][l_row] = (gm < M && g1 < limit1) ? L_mat[gm * limit1 + g1] : 0.0f;
         }
-        atomicAdd(&dB[batch_idx * b_stride_B + row * limit2 + col], sum);
+
+        // Load R_mat tile [BK, BN] (coalesced along limit2)
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            int r_row = step * 4 + (tid / 64);
+            int r_col = tid % 64;
+            int gm = t * BK + r_row;
+            int g2 = bx * BN + r_col;
+            s_R[r_row][r_col] = (gm < M && g2 < limit2) ? R_mat[gm * limit2 + g2] : 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int p = 0; p < BK; ++p) {
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) r_L[i] = s_L[ty * TM + i][p];
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) r_R[j] = s_R[p][tx * TN + j];
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    r_out[i][j] += r_L[i] * r_R[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int base_row = by * BM + ty * TM;
+    int base_col = bx * BN + tx * TN;
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        int out_row = base_row + i;
+        if (out_row < limit1) {
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                int out_col = base_col + j;
+                if (out_col < limit2) {
+                    atomicAdd(&batch_dB[out_row * limit2 + out_col], r_out[i][j]);
+                }
+            }
+        }
     }
 }
 
@@ -317,7 +463,7 @@ std::shared_ptr<Tensor> bmm(std::shared_ptr<Tensor> A, std::shared_ptr<Tensor> B
     int b_stride_B = (ndimB >= 3) ? B->strides[ndimB - 3] : 0;
     int b_stride_C = M * N; // Output is always allocated contiguously
 
-    bool aligned = (K % 4 == 0) && (transB || (N % 4 == 0));
+    bool aligned = (K % BK == 0) && (transB || (N % 4 == 0));
 
     if (aligned) {
         dim3 threads(16, 16);
@@ -351,14 +497,14 @@ std::shared_ptr<Tensor> bmm(std::shared_ptr<Tensor> A, std::shared_ptr<Tensor> B
             
             dim3 threadsBack(16, 16);
             if (req_a) {
-                dim3 gridA((K + 15)/16, (M + 15)/16, batches);
+                dim3 gridA((K + BN - 1) / BN, (M + BM - 1) / BM, batches);
                 bmm_backward_A_kernel<<<gridA, threadsBack>>>(
                     A->grad.get(), out->grad.get(), B->data.get(), M, N, K, b_stride_A, b_stride_B, b_stride_C, transB);
             }
             if (req_b) {
                 int limit1 = transB ? N : K;
                 int limit2 = transB ? K : N;
-                dim3 gridB((limit2 + 15)/16, (limit1 + 15)/16, batches);
+                dim3 gridB((limit2 + BN - 1) / BN, (limit1 + BM - 1) / BM, batches);
                 bmm_backward_B_kernel<<<gridB, threadsBack>>>(
                     B->grad.get(), A->data.get(), out->grad.get(), M, N, K, b_stride_A, b_stride_B, b_stride_C, transB);
             }

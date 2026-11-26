@@ -1,8 +1,11 @@
 #include "../layers/encoder.h"
+#include <cmath>
 
-TransformerEncoderBlock::TransformerEncoderBlock(int embed_dim, int num_heads) 
-    : mhsa(embed_dim, num_heads), ln1(embed_dim), ln2(embed_dim),
-      mlp1(embed_dim, embed_dim * 4), mlp2(embed_dim * 4, embed_dim) {}
+TransformerEncoderBlock::TransformerEncoderBlock(int embed_dim, int num_heads, int num_blocks) 
+    : mhsa(embed_dim, num_heads, 0.02f / std::sqrt(2.0f * num_blocks)),
+      ln1(embed_dim), ln2(embed_dim),
+      mlp1(embed_dim, embed_dim * 4),
+      mlp2(embed_dim * 4, embed_dim, true, 0.02f / std::sqrt(2.0f * num_blocks)) {}
 
 std::shared_ptr<Tensor> TransformerEncoderBlock::forward(std::shared_ptr<Tensor> x) {
     // X1 = X + MHSA(LN1(X))
@@ -20,9 +23,11 @@ std::shared_ptr<Tensor> TransformerEncoderBlock::forward(std::shared_ptr<Tensor>
 }
 
 TransformerEncoder::TransformerEncoder(int vocab_size, int embed_dim, int num_heads, int num_blocks, int max_seq_len)
-    : token_embed(vocab_size, embed_dim), pos_embed(max_seq_len, embed_dim), final_ln(embed_dim) {
+    : vocab_size(vocab_size), embed_dim(embed_dim), num_heads(num_heads),
+      num_blocks(num_blocks), max_seq_len(max_seq_len),
+      token_embed(vocab_size, embed_dim), pos_embed(max_seq_len, embed_dim), final_ln(embed_dim) {
     for (int i = 0; i < num_blocks; ++i) {
-        blocks.push_back(std::make_shared<TransformerEncoderBlock>(embed_dim, num_heads));
+        blocks.push_back(std::make_shared<TransformerEncoderBlock>(embed_dim, num_heads, num_blocks));
     }
 }
 
