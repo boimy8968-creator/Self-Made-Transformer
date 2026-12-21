@@ -79,7 +79,7 @@ BinaryDataLoader::BinaryDataLoader(const std::string& filename, int max_batch_si
     }
 
     // 1. Open the binary dataset file via POSIX open()
-    fd = open(filename.c_str(), O_RDONLY);
+    fd = open(filename.c_str(), O_RDONLY);// Read only access to the binary dataset file
     if (fd == -1) {
         fail("Failed to open binary dataset file: " + filename);
     }

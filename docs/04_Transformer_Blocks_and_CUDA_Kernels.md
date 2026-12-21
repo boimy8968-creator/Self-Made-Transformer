@@ -298,7 +298,7 @@ sequenceDiagram
     BMM2->>OUT: permute back + out_proj
 ```
 
-### Complete Forward Attention Pipeline
+###  Complete Forward Attention Pipeline
 
 ```cpp
 // layers/modules.h: Lines 86-120
